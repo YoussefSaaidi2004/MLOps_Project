@@ -1,28 +1,35 @@
 """
 modele_pipeline.py
 Pipeline de classification binaire : prédire un séjour long (>= 7 jours)
-sur diabetic_data.csv (XGBoost / LightGBM).
+sur diabetic_data.csv (XGBoost / LightGBM) avec suivi et registre MLflow.
 
 Fonctions principales :
-    prepare_data()   : charge et prétraite les données, split train/test par patient
-    train_model()    : entraîne un modèle (XGBoost ou LightGBM)
-    evaluate_model() : calcule les métriques pour plusieurs seuils
-    save_model()     : sauvegarde le modèle et ses métadonnées
-    load_model()     : recharge un modèle sauvegardé
+    prepare_data()        : charge et prétraite les données, split train/test par patient
+    train_model()         : entraîne un modèle (XGBoost ou LightGBM)
+    evaluate_model()      : calcule les métriques pour plusieurs seuils
+    save_model()          : sauvegarde le modèle et ses métadonnées
+    load_model()          : recharge un modèle sauvegardé
+    configure_mlflow()    : configure l'URI, l'expérience et l'autologging MLflow
+    log_run_to_mlflow()   : journalise un entraînement complet (+ Model Registry optionnel)
 """
 
 from __future__ import annotations
 
 import os
 import re
+import tempfile
 import time
 import warnings
 from pathlib import Path
 
 import joblib
+import mlflow
+import mlflow.lightgbm
+import mlflow.xgboost
 import numpy as np
 import pandas as pd
 from lightgbm import LGBMClassifier
+from mlflow.models import infer_signature
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -42,6 +49,7 @@ warnings.filterwarnings("ignore")
 RANDOM_STATE = 42
 LONG_STAY_DAYS = 7
 DEFAULT_MODEL_PATH = "resultats_xgboost_binaire/xgboost_sans_equilibrage.joblib"
+DEFAULT_EXPERIMENT_NAME = "sejour_long_diabete"
 
 # Patient d'exemple (format de diabetic_data.csv) : API, flow Prefect "predict" et "all"
 EXAMPLE_FEATURES = {
@@ -201,6 +209,24 @@ def xgb_params(random_state: int = RANDOM_STATE) -> dict:
     )
 
 
+def lgbm_params(random_state: int = RANDOM_STATE) -> dict:
+    return dict(
+        n_estimators=180,
+        learning_rate=0.05,
+        num_leaves=31,
+        max_depth=-1,
+        min_child_samples=50,
+        colsample_bytree=0.9,
+        reg_lambda=3.0,
+        subsample=0.9,
+        subsample_freq=1,
+        max_bin=127,
+        random_state=random_state,
+        n_jobs=min(4, os.cpu_count() or 2),
+        verbosity=-1,
+    )
+
+
 def train_model(
     X_train: pd.DataFrame,
     y_train: pd.Series,
@@ -220,22 +246,7 @@ def train_model(
         model = XGBClassifier(**xgb_params(random_state), scale_pos_weight=weight)
         model.fit(X_train, y_train, verbose=False)
     elif model_type == "lightgbm":
-        model = LGBMClassifier(
-            n_estimators=180,
-            learning_rate=0.05,
-            num_leaves=31,
-            max_depth=-1,
-            min_child_samples=50,
-            colsample_bytree=0.9,
-            reg_lambda=3.0,
-            subsample=0.9,
-            subsample_freq=1,
-            max_bin=127,
-            scale_pos_weight=weight,
-            random_state=random_state,
-            n_jobs=min(4, os.cpu_count() or 2),
-            verbosity=-1,
-        )
+        model = LGBMClassifier(**lgbm_params(random_state), scale_pos_weight=weight)
         model.fit(X_train, y_train)
     else:
         raise ValueError("model_type doit être 'xgboost' ou 'lightgbm'")
@@ -292,7 +303,7 @@ def evaluate_model(
 
 
 # --------------------------------------------------------------------------- #
-# 4. Sauvegarde / chargement
+# 4. Sauvegarde / chargement (joblib)
 # --------------------------------------------------------------------------- #
 def save_model(model, path: str | Path, **metadata) -> Path:
     """Sauvegarde le modèle avec ses métadonnées (colonnes, seuil, etc.) via joblib."""
@@ -311,7 +322,169 @@ def load_model(path: str | Path) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# 5. Prédiction (utilisée par l'API FastAPI, app.py)
+# 5. Configuration & journalisation MLflow (Tracking + Models + Registry)
+# --------------------------------------------------------------------------- #
+def configure_mlflow(
+    experiment_name: str = DEFAULT_EXPERIMENT_NAME,
+    tracking_uri: str | None = None,
+    artifact_location: str | None = None,
+    autolog: bool = False,
+):
+    """Configure MLflow, crée l'expérience si nécessaire et l'active toujours.
+
+    Par défaut, le client se connecte au serveur local MLflow sur le port 5000.
+    La variable MLFLOW_TRACKING_URI peut remplacer cette adresse.
+    """
+    resolved_uri = (
+        tracking_uri
+        or os.getenv("MLFLOW_TRACKING_URI")
+        or "http://127.0.0.1:5000"
+    )
+    mlflow.set_tracking_uri(resolved_uri)
+
+    if autolog:
+        mlflow.xgboost.autolog(log_models=False)
+        mlflow.lightgbm.autolog(log_models=False)
+
+    # Créer l'expérience si elle n'existe pas.
+    experiment = mlflow.get_experiment_by_name(experiment_name)
+    if experiment is None:
+        experiment_id = mlflow.create_experiment(
+            name=experiment_name,
+            artifact_location=artifact_location,
+        )
+        # La création seule ne définit pas l'expérience active.
+        mlflow.set_experiment(experiment_id=experiment_id)
+    else:
+        mlflow.set_experiment(experiment_name=experiment_name)
+
+    # Relire l'expérience active pour retourner ses informations à Prefect.
+    experiment = mlflow.get_experiment_by_name(experiment_name)
+    if experiment is None:
+        raise RuntimeError(
+            f"Impossible de créer ou sélectionner l'expérience MLflow : {experiment_name}"
+        )
+
+    print(f"[MLflow] Tracking URI : {mlflow.get_tracking_uri()}", flush=True)
+    print(
+        f"[MLflow] Expérience active : {experiment.name} "
+        f"(id={experiment.experiment_id})",
+        flush=True,
+    )
+    return experiment
+
+def _flatten_metrics_for_mlflow(results_df: pd.DataFrame) -> dict[str, float]:
+    """Convertit le DataFrame d'évaluation multi-seuils en métriques numériques plates."""
+    flat: dict[str, float] = {}
+    metric_key_map = {
+        "Accuracy": "accuracy",
+        "Balanced accuracy": "balanced_accuracy",
+        "Précision séjour long": "precision_long_stay",
+        "Rappel séjour long": "recall_long_stay",
+        "F1 séjour long": "f1_long_stay",
+        "Macro-F1": "macro_f1",
+        "ROC-AUC": "roc_auc",
+        "PR-AUC": "pr_auc",
+        "Prédictions positives (%)": "pred_positive_pct",
+    }
+    for _, row in results_df.iterrows():
+        th_tag = str(row["Seuil"]).replace(".", "_")
+        for col, slug in metric_key_map.items():
+            flat[f"{slug}_th_{th_tag}"] = float(row[col])
+    return flat
+
+
+def log_run_to_mlflow(
+    model,
+    data: dict,
+    results_df: pd.DataFrame,
+    model_type: str = "xgboost",
+    balanced: bool = False,
+    threshold_reference: float = 0.27,
+    run_name: str | None = None,
+    registered_model_name: str | None = None,
+    local_bundle_path: str | Path | None = None,
+    extra_tags: dict | None = None,
+) -> dict:
+    """Journalise paramètres, métriques, artefacts et modèle MLflow (+ Registry optionnel)."""
+    # Sécurise le tracking même si cette fonction est appelée depuis une tâche Prefect
+    # sans que configure_mlflow() ait été exécutée auparavant dans ce processus.
+    experiment_name = os.getenv("MLFLOW_EXPERIMENT_NAME", DEFAULT_EXPERIMENT_NAME)
+    configure_mlflow(
+        experiment_name=experiment_name,
+        tracking_uri=os.getenv("MLFLOW_TRACKING_URI"),
+    )
+
+    weight = float((data["y_train"] == 0).sum() / (data["y_train"] == 1).sum()) if balanced else 1.0
+    base_params = xgb_params(RANDOM_STATE) if model_type == "xgboost" else lgbm_params(RANDOM_STATE)
+    logged_params = {
+        **base_params,
+        "model_type": model_type,
+        "balanced": balanced,
+        "scale_pos_weight": round(weight, 6),
+        "long_stay_days": LONG_STAY_DAYS,
+        "threshold_reference": threshold_reference,
+        "n_features": len(data["feature_columns"]),
+        "train_patients": data["train_patients"],
+        "test_patients": data["test_patients"],
+    }
+
+    resolved_run_name = run_name or f"{model_type}_{'balanced' if balanced else 'unbalanced'}"
+
+    with mlflow.start_run(run_name=resolved_run_name) as run:
+        mlflow.log_params(logged_params)
+        mlflow.set_tags({
+            "pipeline": "modele_pipeline.py",
+            "target": f"time_in_hospital >= {LONG_STAY_DAYS}",
+            "model_type": model_type,
+            **(extra_tags or {}),
+        })
+
+        mlflow.log_metrics(_flatten_metrics_for_mlflow(results_df))
+
+        # Artefact CSV des métriques par seuil
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            metrics_csv = Path(tmp_dir) / "evaluation_metrics.csv"
+            results_df.to_csv(metrics_csv, index=False)
+            mlflow.log_artifact(str(metrics_csv), artifact_path="evaluation")
+
+        # Sauvegarde locale joblib optionnelle + log en artefact
+        if local_bundle_path is not None:
+            saved_path = save_model(
+                model,
+                local_bundle_path,
+                model_type=model_type,
+                balanced=balanced,
+                threshold_reference=threshold_reference,
+                feature_columns=data["feature_columns"],
+                categories=data["categories"],
+                numeric_columns=data["numeric_columns"],
+                categorical_columns=data["categorical_columns"],
+            )
+            mlflow.log_artifact(str(saved_path), artifact_path="joblib_bundle")
+
+        # Empaquetage MLflow Model (signature + exemple d'entrée) + Model Registry optionnel
+        X_sample = data["X_train"].head(5)
+        signature = infer_signature(X_sample, model.predict_proba(X_sample)[:, 1])
+        log_fn = mlflow.xgboost.log_model if model_type == "xgboost" else mlflow.lightgbm.log_model
+
+        model_info = log_fn(
+            model,
+            artifact_path="model",
+            signature=signature,
+            input_example=X_sample,
+            registered_model_name=registered_model_name,
+        )
+
+        return {
+            "run_id": run.info.run_id,
+            "model_uri": model_info.model_uri,
+            "registered_model_name": registered_model_name,
+        }
+
+
+# --------------------------------------------------------------------------- #
+# 6. Prédiction (utilisée par l'API FastAPI, app.py)
 # --------------------------------------------------------------------------- #
 def _age_to_num(value) -> float:
     """Convertit une tranche d'âge '[60-70)' en milieu de tranche (65.0)."""
@@ -333,10 +506,10 @@ def build_feature_frame(
 ) -> pd.DataFrame:
     """Construit la ligne de variables attendue par le modèle à partir d'un dictionnaire.
 
-    - 'age' (ex. '[60-70)') est converti en 'age_num' ;
-    - les variables absentes valent NaN (numériques) ou 'Inconnu' (catégorielles) ;
-    - une modalité jamais vue à l'entraînement devient 'Inconnu' (ou NaN) ;
-    - une variable inconnue du modèle (ex. patient_nbr) est refusée.
+- 'age' (ex. '[60-70)') est converti en 'age_num' ;
+- les variables absentes valent NaN (numériques) ou 'Inconnu' (catégorielles) ;
+- une modalité jamais vue à l'entraînement devient 'Inconnu' (ou NaN) ;
+- une variable inconnue du modèle (ex. patient_nbr) est refusée.
     """
     row = dict(features)
     if "age" in row:
@@ -390,3 +563,7 @@ def predict(bundle: dict, features: dict, threshold: float | None = None) -> dic
         "threshold": used,
         "label": "séjour long (>= 7 jours)" if prediction else "séjour court (< 7 jours)",
     }
+
+
+if __name__ == "__main__":
+    configure_mlflow(experiment_name=DEFAULT_EXPERIMENT_NAME)
