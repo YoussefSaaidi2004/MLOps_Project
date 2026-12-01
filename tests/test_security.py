@@ -14,7 +14,7 @@ import main as pipeline
 from modele_pipeline import load_model
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = ["modele_pipeline.py", "main.py", "pipeline_prefect.py"]
+FILES = ["modele_pipeline.py", "main.py", "pipeline_prefect.py", "app.py"]
 IDENTIFIERS = {"encounter_id", "patient_nbr"}
 DANGEROUS_NAMES = {"eval", "exec"}
 DANGEROUS_ATTRS = {("os", "system"), ("os", "popen"), ("pickle", "load"), ("pickle", "loads")}

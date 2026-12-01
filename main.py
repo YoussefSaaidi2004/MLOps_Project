@@ -15,9 +15,11 @@ import numpy as np
 import pandas as pd
 
 from modele_pipeline import (
+    DEFAULT_MODEL_PATH,
     RANDOM_STATE,
     evaluate_model,
     load_model,
+    predict,
     prepare_data,
     save_model,
     train_model,
@@ -62,6 +64,7 @@ def step_save(models, data, out):
             name=name,
             threshold_reference=0.27,
             feature_columns=data["feature_columns"],
+            categories=data["categories"],
             numeric_columns=data["numeric_columns"],
             categorical_columns=data["categorical_columns"],
             scale_pos_weight=data["scale_pos_weight"],
@@ -113,6 +116,14 @@ def step_evaluate(models, data, out):
             pred[f"pred_{safe_name(name)}_{int(th * 100):03d}"] = (p >= th).astype(int)
     pred.to_csv(out / "predictions_test.csv", index=False)
     return results, probas
+
+
+def step_predict(features, model_path=DEFAULT_MODEL_PATH, threshold=None):
+    """Prédiction : charge un modèle sauvegardé et prédit pour un patient (dictionnaire)."""
+    bundle = load_model(model_path)
+    if "categories" not in bundle:
+        raise ValueError("Modèle sans catégories : relancez le flow train")
+    return predict(bundle, features, threshold)
 
 
 def main():

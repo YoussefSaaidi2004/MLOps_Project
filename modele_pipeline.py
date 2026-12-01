@@ -14,6 +14,7 @@ Fonctions principales :
 from __future__ import annotations
 
 import os
+import re
 import time
 import warnings
 from pathlib import Path
@@ -40,6 +41,33 @@ warnings.filterwarnings("ignore")
 
 RANDOM_STATE = 42
 LONG_STAY_DAYS = 7
+DEFAULT_MODEL_PATH = "resultats_xgboost_binaire/xgboost_sans_equilibrage.joblib"
+
+# Patient d'exemple (format de diabetic_data.csv) : API, flow Prefect "predict" et "all"
+EXAMPLE_FEATURES = {
+    "race": "Caucasian",
+    "gender": "Female",
+    "age": "[60-70)",
+    "admission_type_id": 1,
+    "admission_source_id": 7,
+    "payer_code": "MC",
+    "medical_specialty": "InternalMedicine",
+    "num_lab_procedures": 44,
+    "num_procedures": 1,
+    "num_medications": 16,
+    "number_outpatient": 0,
+    "number_emergency": 0,
+    "number_inpatient": 0,
+    "diag_1": "428",
+    "diag_2": "250",
+    "diag_3": "401",
+    "number_diagnoses": 9,
+    "max_glu_serum": "None",
+    "A1Cresult": "None",
+    "insulin": "Steady",
+    "change": "Ch",
+    "diabetesMed": "Yes",
+}
 
 # Colonnes exclues pour éviter les fuites de données (cible, identifiants, variables de sortie)
 EXCLUDE_COLS = [
@@ -142,6 +170,7 @@ def prepare_data(
         "y_test": y_test,
         "scale_pos_weight": scale_pos,
         "feature_columns": list(X.columns),
+        "categories": {c: list(X[c].cat.categories) for c in cat_cols},
         "numeric_columns": num_cols,
         "categorical_columns": cat_cols,
         "train_patients": int(groups.iloc[train_idx].nunique()),
@@ -279,3 +308,85 @@ def load_model(path: str | Path) -> dict:
     bundle = joblib.load(path)
     print(f"Modèle chargé : {path}", flush=True)
     return bundle
+
+
+# --------------------------------------------------------------------------- #
+# 5. Prédiction (utilisée par l'API FastAPI, app.py)
+# --------------------------------------------------------------------------- #
+def _age_to_num(value) -> float:
+    """Convertit une tranche d'âge '[60-70)' en milieu de tranche (65.0)."""
+    match = re.fullmatch(r"\[(\d+)-(\d+)\)", str(value).strip())
+    if not match:
+        raise ValueError("'age' doit avoir le format '[60-70)'")
+    return (float(match.group(1)) + float(match.group(2))) / 2
+
+
+def _category_label(value) -> str:
+    """Texte d'une valeur catégorielle (1.0 devient '1', comme à l'entraînement)."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value)
+
+
+def build_feature_frame(
+    features: dict, feature_columns: list, numeric_columns: list, categories: dict
+) -> pd.DataFrame:
+    """Construit la ligne de variables attendue par le modèle à partir d'un dictionnaire.
+
+    - 'age' (ex. '[60-70)') est converti en 'age_num' ;
+    - les variables absentes valent NaN (numériques) ou 'Inconnu' (catégorielles) ;
+    - une modalité jamais vue à l'entraînement devient 'Inconnu' (ou NaN) ;
+    - une variable inconnue du modèle (ex. patient_nbr) est refusée.
+    """
+    row = dict(features)
+    if "age" in row:
+        age = row.pop("age")
+        row.setdefault("age_num", _age_to_num(age))
+
+    unknown = sorted(set(row) - set(feature_columns))
+    if unknown:
+        raise ValueError(f"Variables inconnues : {', '.join(unknown)}")
+
+    data = {}
+    for col in feature_columns:
+        value = row.get(col)
+        if col in numeric_columns:
+            if value is None:
+                data[col] = [np.nan]
+                continue
+            try:
+                data[col] = [float(value)]
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"'{col}' doit être numérique") from exc
+        else:
+            cats = categories[col]
+            label = "Inconnu" if value is None else _category_label(value)
+            if label not in cats:
+                label = "Inconnu" if "Inconnu" in cats else None
+            data[col] = pd.Categorical([label], categories=cats)
+    return pd.DataFrame(data, columns=feature_columns)
+
+
+def predict(bundle: dict, features: dict, threshold: float | None = None) -> dict:
+    """Prédit si le séjour sera long (>= 7 jours) pour un patient.
+
+    bundle   : dictionnaire retourné par load_model() (modèle + métadonnées)
+    features : dictionnaire {variable: valeur}
+    threshold: seuil de décision (par défaut, le seuil de référence sauvegardé, sinon 0.5)
+    """
+    frame = build_feature_frame(
+        features,
+        bundle["feature_columns"],
+        bundle["numeric_columns"],
+        bundle["categories"],
+    )
+    probability = float(bundle["model"].predict_proba(frame)[:, 1][0])
+    default = bundle.get("threshold_reference", 0.5)
+    used = float(threshold) if threshold is not None else float(default)
+    prediction = int(probability >= used)
+    return {
+        "prediction": prediction,
+        "probability": round(probability, 4),
+        "threshold": used,
+        "label": "séjour long (>= 7 jours)" if prediction else "séjour court (< 7 jours)",
+    }

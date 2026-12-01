@@ -6,8 +6,10 @@ import pytest
 
 import main as pipeline
 from modele_pipeline import (
+    build_feature_frame,
     evaluate_model,
     load_model,
+    predict,
     prepare_data,
     save_model,
     train_model,
@@ -136,3 +138,54 @@ def test_main_steps_end_to_end(csv_path, tmp_path):
 
 def test_safe_name_has_no_spaces_or_accents():
     assert pipeline.safe_name("XGBoost équilibré") == "xgboost_equilibre"
+
+
+# ------------------------------- predict (API) ------------------------------ #
+@pytest.fixture(scope="module")
+def bundle(data):
+    model = train_model(data["X_train"], data["y_train"], model_type="xgboost")
+    return {
+        "model": model,
+        "feature_columns": data["feature_columns"],
+        "numeric_columns": data["numeric_columns"],
+        "categories": data["categories"],
+        "threshold_reference": 0.27,
+    }
+
+
+def test_predict_returns_probability_and_label(bundle):
+    result = predict(bundle, {"gender": "Female", "age": "[50-60)", "num_medications": 12})
+    assert 0 <= result["probability"] <= 1
+    assert result["prediction"] in (0, 1)
+    assert result["threshold"] == pytest.approx(0.27)
+    assert result["prediction"] == int(result["probability"] >= 0.27)
+    assert "séjour" in result["label"]
+
+
+def test_predict_custom_threshold(bundle):
+    assert predict(bundle, {}, threshold=0.0)["prediction"] == 1
+
+
+def test_predict_rejects_unknown_feature(bundle):
+    with pytest.raises(ValueError):
+        predict(bundle, {"patient_nbr": 123})
+
+
+def test_predict_rejects_invalid_values(bundle):
+    with pytest.raises(ValueError):
+        predict(bundle, {"num_medications": "abc"})
+    with pytest.raises(ValueError):
+        predict(bundle, {"age": "soixante"})
+
+
+def test_build_feature_frame_age_and_unseen_category(data):
+    frame = build_feature_frame(
+        {"age": "[60-70)", "gender": "valeur-jamais-vue"},
+        data["feature_columns"],
+        data["numeric_columns"],
+        data["categories"],
+    )
+    assert frame.shape == (1, len(data["feature_columns"]))
+    assert list(frame.columns) == data["feature_columns"]
+    assert frame.loc[0, "age_num"] == 65.0
+    assert pd.isna(frame.loc[0, "gender"])
