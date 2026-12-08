@@ -1,0 +1,69 @@
+artifact_path: mlflow-artifacts:/1/models/m-e755f1cea7d545ef8217e6d03293fc74/artifacts
+flavors:
+  lightgbm:
+    code: null
+    data: model.skops
+    lgb_version: 4.7.0
+    model_class: lightgbm.sklearn.LGBMClassifier
+    serialization_format: skops
+    skops_trusted_types:
+    - lightgbm.basic.Booster
+    - collections.OrderedDict
+    - lightgbm.sklearn.LGBMRegressor
+    - lightgbm.sklearn.LGBMClassifier
+  python_function:
+    data: model.skops
+    env:
+      conda: conda.yaml
+      virtualenv: python_env.yaml
+    loader_module: mlflow.lightgbm
+    python_version: 3.10.12
+is_signature_from_type_hint: false
+mlflow_version: 3.18.0
+model_id: m-e755f1cea7d545ef8217e6d03293fc74
+model_size_bytes: 1961549
+model_uuid: m-e755f1cea7d545ef8217e6d03293fc74
+prompts: null
+run_id: 14c5c7c087d844e39c39e22f77fd3fae
+saved_input_example_info:
+  artifact_path: input_example.json
+  pandas_orient: split
+  serving_input_path: serving_input_example.json
+  type: dataframe
+signature:
+  inputs: '[{"type": "string", "name": "race", "required": true}, {"type": "string",
+    "name": "gender", "required": true}, {"type": "string", "name": "admission_type_id",
+    "required": true}, {"type": "string", "name": "admission_source_id", "required":
+    true}, {"type": "string", "name": "payer_code", "required": true}, {"type": "string",
+    "name": "medical_specialty", "required": true}, {"type": "long", "name": "num_lab_procedures",
+    "required": true}, {"type": "long", "name": "num_procedures", "required": true},
+    {"type": "long", "name": "num_medications", "required": true}, {"type": "long",
+    "name": "number_outpatient", "required": true}, {"type": "long", "name": "number_emergency",
+    "required": true}, {"type": "long", "name": "number_inpatient", "required": true},
+    {"type": "string", "name": "diag_1", "required": true}, {"type": "string", "name":
+    "diag_2", "required": true}, {"type": "string", "name": "diag_3", "required":
+    true}, {"type": "long", "name": "number_diagnoses", "required": true}, {"type":
+    "string", "name": "max_glu_serum", "required": true}, {"type": "string", "name":
+    "A1Cresult", "required": true}, {"type": "string", "name": "metformin", "required":
+    true}, {"type": "string", "name": "repaglinide", "required": true}, {"type": "string",
+    "name": "nateglinide", "required": true}, {"type": "string", "name": "chlorpropamide",
+    "required": true}, {"type": "string", "name": "glimepiride", "required": true},
+    {"type": "string", "name": "acetohexamide", "required": true}, {"type": "string",
+    "name": "glipizide", "required": true}, {"type": "string", "name": "glyburide",
+    "required": true}, {"type": "string", "name": "tolbutamide", "required": true},
+    {"type": "string", "name": "pioglitazone", "required": true}, {"type": "string",
+    "name": "rosiglitazone", "required": true}, {"type": "string", "name": "acarbose",
+    "required": true}, {"type": "string", "name": "miglitol", "required": true}, {"type":
+    "string", "name": "troglitazone", "required": true}, {"type": "string", "name":
+    "tolazamide", "required": true}, {"type": "string", "name": "insulin", "required":
+    true}, {"type": "string", "name": "glyburide-metformin", "required": true}, {"type":
+    "string", "name": "glipizide-metformin", "required": true}, {"type": "string",
+    "name": "glimepiride-pioglitazone", "required": true}, {"type": "string", "name":
+    "metformin-rosiglitazone", "required": true}, {"type": "string", "name": "metformin-pioglitazone",
+    "required": true}, {"type": "string", "name": "change", "required": true}, {"type":
+    "string", "name": "diabetesMed", "required": true}, {"type": "double", "name":
+    "age_num", "required": true}]'
+  outputs: '[{"type": "tensor", "tensor-spec": {"dtype": "float64", "shape": [-1]}}]'
+  params: null
+type_hint_from_example: false
+utc_time_created: '2026-12-08 13:17:38.698916'

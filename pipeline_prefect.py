@@ -7,6 +7,7 @@ Commandes :
     python pipeline_prefect.py --flow code
     python pipeline_prefect.py --flow install
     python pipeline_prefect.py --flow predict
+    python pipeline_prefect.py --flow cd
 
 Le flow ``all`` prépare les données, entraîne les modèles, sauvegarde et recharge
 les modèles, évalue les résultats puis enregistre chaque modèle dans MLflow.
@@ -18,8 +19,11 @@ import argparse
 import os
 import subprocess  # nosec B404
 import sys
+import time
 import unicodedata
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
 from typing import Any
 
 import pandas as pd
@@ -40,6 +44,11 @@ CODE_FILES = ["modele_pipeline.py", "main.py", "pipeline_prefect.py", "app.py"]
 LINE_LENGTH = "100"
 DEFAULT_CSV = "diabetic_data.csv"
 DEFAULT_OUTPUT = "resultats_xgboost_binaire"
+DEFAULT_DOCKER_IMAGE = "fastapi-mlflow-app:latest"
+DEFAULT_DOCKERHUB_USERNAME = os.getenv("DOCKERHUB_USERNAME", "youssefsaaidi2004")
+DEFAULT_DOCKERHUB_REPOSITORY = os.getenv(
+    "DOCKERHUB_REPOSITORY", "youssef_saaidi_4dasi9_mlops"
+)
 
 
 def _normalise_name(value: str) -> str:
@@ -207,7 +216,8 @@ def log_mlflow_task(
 
     for model_key, model in models.items():
         normalized_key = _normalise_name(model_key)
-        model_type = "lightgbm" if "lightgbm" in normalized_key or "lgbm" in normalized_key else "xgboost"
+        is_lightgbm = "lightgbm" in normalized_key or "lgbm" in normalized_key
+        model_type = "lightgbm" if is_lightgbm else "xgboost"
         balanced = "equilibre" in normalized_key and "sans" not in normalized_key
 
         model_results = results.loc[results["Modèle"] == model_key].copy()
@@ -251,6 +261,194 @@ def log_mlflow_task(
 
     logger.info("Journalisation terminée : %d modèle(s).", len(logged_runs))
     return logged_runs
+
+
+# --------------------------------------------------------------------------- #
+# Tâches Docker : build, lancement, vérification et publication
+# --------------------------------------------------------------------------- #
+@task(name="Construire l'image Docker")
+def docker_build_task(
+    image: str = DEFAULT_DOCKER_IMAGE,
+    dockerfile: str = "Dockerfile",
+    context: str = ".",
+) -> str:
+    """Construit l'image Docker de l'API FastAPI."""
+    if not Path(dockerfile).is_file():
+        raise FileNotFoundError(f"Dockerfile introuvable : {Path(dockerfile).resolve()}")
+    if not Path(context).is_dir():
+        raise NotADirectoryError(f"Contexte Docker introuvable : {Path(context).resolve()}")
+    run_cmd(["docker", "build", "--file", dockerfile, "--tag", image, context])
+    return image
+
+
+@task(name="Taguer l'image Docker Hub")
+def docker_tag_task(source_image: str, target_image: str) -> str:
+    """Ajoute un tag Docker Hub à l'image locale construite."""
+    run_cmd(["docker", "tag", source_image, target_image])
+    return target_image
+
+
+@task(name="Lancer le conteneur FastAPI")
+def docker_run_task(
+    image: str,
+    container_name: str = "api-sejour-prefect",
+    host_port: int = 8001,
+    container_port: int = 8000,
+) -> str:
+    """Remplace uniquement le conteneur géré par ce flow, puis le démarre."""
+    if not (1 <= int(host_port) <= 65535 and 1 <= int(container_port) <= 65535):
+        raise ValueError("Les ports Docker doivent être compris entre 1 et 65535.")
+    if not container_name or any(char.isspace() for char in container_name):
+        raise ValueError("Nom de conteneur invalide.")
+
+    existing = subprocess.run(
+        ["docker", "ps", "-aq", "--filter", f"name=^{container_name}$"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if existing.returncode != 0:
+        message = existing.stderr.strip() or "Impossible de vérifier les conteneurs Docker."
+        raise RuntimeError(message)
+    existing_ids = existing.stdout.split()
+    if existing_ids:
+        run_cmd(["docker", "rm", "--force", *existing_ids])
+
+    run_cmd(
+        [
+            "docker",
+            "run",
+            "--detach",
+            "--restart",
+            "unless-stopped",
+            "--name",
+            container_name,
+            "--publish",
+            f"{host_port}:{container_port}",
+            image,
+        ]
+    )
+    return container_name
+
+
+@task(name="Vérifier la santé de l'API conteneurisée")
+def docker_healthcheck_task(
+    url: str,
+    container_name: str = "api-sejour-prefect",
+    attempts: int = 20,
+    interval_seconds: float = 2.0,
+) -> dict[str, str]:
+    """Attend que /health retourne HTTP 200 et status=ok."""
+    logger = get_run_logger()
+    last_error = "aucune réponse"
+    for attempt in range(1, attempts + 1):
+        try:
+            # URL locale construite par le flow, et non fournie par un utilisateur externe.
+            with urlopen(url, timeout=4) as response:  # nosec B310
+                body = response.read().decode("utf-8")
+                if response.status == 200 and '"status"' in body and '"ok"' in body:
+                    logger.info("Health check réussi : %s -> %s", url, body)
+                    return {"url": url, "status": "ok", "body": body}
+                last_error = f"HTTP {response.status} : {body}"
+        except (OSError, URLError, TimeoutError) as exc:
+            last_error = str(exc)
+        logger.info(
+            "Health check %d/%d : API pas encore prête (%s)",
+            attempt,
+            attempts,
+            last_error,
+        )
+        time.sleep(interval_seconds)
+
+    logger.error("Le conteneur ne répond pas au health check. Logs Docker :")
+    logs = subprocess.run(
+        ["docker", "logs", "--tail", "100", container_name],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if logs.stdout:
+        logger.error(logs.stdout.rstrip())
+    if logs.stderr:
+        logger.error(logs.stderr.rstrip())
+    raise RuntimeError(f"Health check échoué pour {url} : {last_error}")
+
+
+@task(name="Publier l'image sur Docker Hub")
+def docker_push_task(image: str) -> str:
+    """Pousse un tag vers Docker Hub. docker login doit avoir été exécuté avant."""
+    run_cmd(["docker", "push", image])
+    return image
+
+
+@flow(name="cd-docker-fastapi")
+def cd_flow(
+    dockerhub_username: str = DEFAULT_DOCKERHUB_USERNAME,
+    dockerhub_repository: str = DEFAULT_DOCKERHUB_REPOSITORY,
+    version: str = "1.0",
+    local_image: str = DEFAULT_DOCKER_IMAGE,
+    dockerfile: str = "Dockerfile",
+    context: str = ".",
+    container_name: str = "api-sejour-prefect",
+    host_port: int = 8001,
+    container_port: int = 8000,
+    push: bool = True,
+) -> dict[str, Any]:
+    """Flow CD : build -> tags -> run -> health check -> push Docker Hub.
+
+    L'image n'est publiée qu'après un health check réussi de l'API.
+    """
+    username = dockerhub_username.strip().lower()
+    repository = dockerhub_repository.strip().lower()
+    if not username or not repository or not version.strip():
+        raise ValueError("Docker Hub username, repository et version sont obligatoires.")
+    if any(char.isspace() for char in username + repository + version):
+        raise ValueError("Les tags Docker ne doivent pas contenir d'espaces.")
+
+    registry_image = f"{username}/{repository}"
+    versioned_image = f"{registry_image}:{version}"
+    latest_image = f"{registry_image}:latest"
+
+    # 1) Build de l'image locale.
+    docker_build_task(image=local_image, dockerfile=dockerfile, context=context)
+
+    # 2) Tags Docker Hub.
+    docker_tag_task(local_image, versioned_image)
+    docker_tag_task(local_image, latest_image)
+
+    # 3) Déploiement local sur un port distinct du conteneur api-sejour manuel.
+    docker_run_task(
+        image=versioned_image,
+        container_name=container_name,
+        host_port=host_port,
+        container_port=container_port,
+    )
+
+    # 4) Vérification avant publication.
+    health_url = f"http://127.0.0.1:{host_port}/health"
+    health = docker_healthcheck_task(health_url, container_name=container_name)
+
+    # 5) Push uniquement si le health check est bon.
+    pushed_images: list[str] = []
+    if push:
+        docker_push_task(versioned_image)
+        docker_push_task(latest_image)
+        pushed_images = [versioned_image, latest_image]
+
+    print("Flow CD Docker terminé avec succès.", flush=True)
+    print(f"API locale : http://127.0.0.1:{host_port}/docs", flush=True)
+    print(f"Health check : {health['status']}", flush=True)
+    if push:
+        print("Images publiées : " + ", ".join(pushed_images), flush=True)
+    else:
+        print("Push Docker Hub ignoré (--skip-push).", flush=True)
+    return {
+        "local_image": local_image,
+        "container_name": container_name,
+        "health": health,
+        "pushed_images": pushed_images,
+        "swagger_url": f"http://127.0.0.1:{host_port}/docs",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -349,12 +547,15 @@ def predict_flow(
 # --------------------------------------------------------------------------- #
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Orchestration Prefect du pipeline de classification avec suivi MLflow."
+        description="Orchestration Prefect du pipeline MLflow et de la livraison Docker (CD)."
     )
     parser.add_argument(
         "--flow",
         default="all",
-        choices=["all", "train", "entrainement", "evaluate", "code", "install", "predict"],
+        choices=[
+            "all", "train", "entrainement", "evaluate", "code", "install",
+            "predict", "cd", "docker",
+        ],
         help="Flow à exécuter (par défaut : all).",
     )
     parser.add_argument("--csv", default=DEFAULT_CSV, help="Chemin vers diabetic_data.csv.")
@@ -384,6 +585,41 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MODEL_PATH,
         help="Fichier Joblib utilisé par --flow predict.",
     )
+    parser.add_argument(
+        "--dockerhub-username",
+        default=DEFAULT_DOCKERHUB_USERNAME,
+        help="Namespace Docker Hub (en minuscules).",
+    )
+    parser.add_argument(
+        "--dockerhub-repository",
+        default=DEFAULT_DOCKERHUB_REPOSITORY,
+        help="Nom du repository Docker Hub.",
+    )
+    parser.add_argument("--docker-version", default="1.0", help="Tag version Docker Hub.")
+    parser.add_argument(
+        "--docker-image",
+        default=DEFAULT_DOCKER_IMAGE,
+        help="Tag local de l'image.",
+    )
+    parser.add_argument("--dockerfile", default="Dockerfile", help="Chemin du Dockerfile.")
+    parser.add_argument("--docker-context", default=".", help="Contexte de construction Docker.")
+    parser.add_argument(
+        "--container-name",
+        default="api-sejour-prefect",
+        help="Nom du conteneur CD.",
+    )
+    parser.add_argument("--host-port", type=int, default=8001, help="Port exposé sur Ubuntu.")
+    parser.add_argument(
+        "--container-port",
+        type=int,
+        default=8000,
+        help="Port FastAPI dans le conteneur.",
+    )
+    parser.add_argument(
+        "--skip-push",
+        action="store_true",
+        help="Construit et teste le conteneur sans le publier sur Docker Hub.",
+    )
     return parser
 
 
@@ -396,7 +632,8 @@ def main() -> None:
         if not csv_file.is_file():
             raise FileNotFoundError(
                 f"Dataset introuvable : {csv_file.resolve()}\n"
-                "Place diabetic_data.csv dans le répertoire du projet ou utilise --csv /chemin/fichier.csv."
+                "Place diabetic_data.csv dans le répertoire du projet ou utilise "
+                "--csv /chemin/fichier.csv."
             )
 
     if args.flow == "all":
@@ -422,6 +659,19 @@ def main() -> None:
         install_flow(requirements=args.requirements)
     elif args.flow == "predict":
         predict_flow(model_path=args.model_path)
+    elif args.flow in {"cd", "docker"}:
+        cd_flow(
+            dockerhub_username=args.dockerhub_username,
+            dockerhub_repository=args.dockerhub_repository,
+            version=args.docker_version,
+            local_image=args.docker_image,
+            dockerfile=args.dockerfile,
+            context=args.docker_context,
+            container_name=args.container_name,
+            host_port=args.host_port,
+            container_port=args.container_port,
+            push=not args.skip_push,
+        )
 
 
 if __name__ == "__main__":
